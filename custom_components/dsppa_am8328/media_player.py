@@ -317,6 +317,26 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             return
         await self._async_wake(source)
 
+    def _wake_source_for(self, zone: int, source: int, current: int) -> int | None:
+        """The input a group member should use when the group wakes on `source`.
+
+        A group can mix DLNA rooms and line-in rooms (e.g. Gym on AUX1 fed by
+        VLC). A line-in room has no DLNA renderer, so when the group wakes on
+        DLNA it listens on its own line input instead. When the line-in player
+        wakes the group, rooms already on their DLNA renderer stay there
+        (None = leave this zone's input alone).
+        """
+        if zone in LINE_IN_PLAYERS and is_dlna_source(source):
+            return self._line_in_source_for(zone) or source
+        if (
+            zone not in LINE_IN_PLAYERS
+            and not is_dlna_source(source)
+            and source == self._line_in_source
+            and is_dlna_source(current)
+        ):
+            return None
+        return source
+
     async def _async_wake(self, source: int) -> None:
         async with self.coordinator.control_lock:
             await self._async_wake_locked(source)
@@ -334,14 +354,17 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 state = self.coordinator.data.zones.get(zone)
                 if state is None:
                     continue
+                target = self._wake_source_for(zone, source, state.source)
+                if target is None:
+                    continue
                 if not state.power:
                     state.power = True
                     await self.coordinator.hub.async_set_power(zone, True)
-                if state.source != source and not (
-                    is_dlna_source(source) and is_dlna_source(state.source)
+                if state.source != target and not (
+                    is_dlna_source(target) and is_dlna_source(state.source)
                 ):
-                    state.source = source
-                    await self.coordinator.hub.async_set_source(zone, source)
+                    state.source = target
+                    await self.coordinator.hub.async_set_source(zone, target)
         except Am8328Error as err:
             _LOGGER.warning(
                 "Could not wake zone %s for playback: %s", self._zone, err
@@ -724,12 +747,22 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         """Join distinct renderers without hiding failures or restarting the leader."""
         leader = existing[0]
         current = self._group_stream(leader)
+        # Line-in rooms (e.g. Gym on AUX1 fed by VLC) have no DLNA renderer:
+        # they get the leader's stream through their own line-in player.
+        line_in_added = [z for z in added if z in LINE_IN_PLAYERS]
+        dlna_added = [z for z in added if z not in LINE_IN_PLAYERS]
         old_renderers = {self._renderer_for_zone(z) for z in existing}
         new_renderers = list(dict.fromkeys(
-            self._renderer_for_zone(z) for z in added
+            self._renderer_for_zone(z) for z in dlna_added
             if self._renderer_for_zone(z) not in old_renderers
         ))
-        for zone in added:
+        old_players = {LINE_IN_PLAYERS[z][1] for z in existing if z in LINE_IN_PLAYERS}
+        new_players = list(dict.fromkeys(
+            LINE_IN_PLAYERS[z][1] for z in line_in_added
+            if LINE_IN_PLAYERS[z][1] not in old_players
+        ))
+        targets: dict[int, int] = {}
+        for zone in dlna_added:
             entity_id = self._renderer_for_zone(zone)
             target = self.hass.states.get(entity_id) if entity_id else None
             if not entity_id or target is None or target.state in ("unavailable", "unknown"):
@@ -737,11 +770,32 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                     f"Cannot join zone {zone}: DLNA renderer {entity_id} is unavailable. "
                     "Check this zone's renderer setting."
                 )
-        if new_renderers and current is None:
+            targets[zone] = SOURCE_DLNA
+        for zone in line_in_added:
+            name, player = LINE_IN_PLAYERS[zone]
+            source = self._line_in_source_for(zone)
+            if source is None:
+                raise HomeAssistantError(
+                    f"Cannot join zone {zone}: line input {name!r} is not one of the "
+                    "amplifier's sources. Check LINE_IN_PLAYERS in media_player.py."
+                )
+            state = self.hass.states.get(player)
+            if state is None or state.state == "unavailable":
+                raise HomeAssistantError(
+                    f"Cannot join zone {zone}: line-in player {player} is unavailable. "
+                    "Check that it is running."
+                )
+            targets[zone] = source
+        if (new_renderers or new_players) and current is None:
             raise HomeAssistantError(
                 "Cannot join a separate renderer: the group leader has no current "
                 "stream URL. Start playback on the leader, then join the zone."
             )
+
+        def _routed(zone: int, actual_source: int) -> bool:
+            if is_dlna_source(targets[zone]):
+                return is_dlna_source(actual_source)
+            return actual_source == targets[zone]
 
         async with self.coordinator.control_lock:
             saved = {
@@ -754,11 +808,11 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 for attempt in range(3):
                     for zone in added:
                         await self.coordinator.hub.async_set_power(zone, True)
-                        await self.coordinator.hub.async_set_source(zone, SOURCE_DLNA)
+                        await self.coordinator.hub.async_set_source(zone, targets[zone])
                     await asyncio.sleep(0.2)
                     actual = await self.coordinator.hub.async_get_state()
                     if all(z in actual and actual[z].power and
-                           is_dlna_source(actual[z].source) for z in added):
+                           _routed(z, actual[z].source) for z in added):
                         break
                 else:
                     raise HomeAssistantError(
@@ -800,6 +854,17 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                         self.coordinator.renderer_started[renderer_id] = (
                             media_id, time.monotonic()
                         )
+                    for player in new_players:
+                        try:
+                            await self._async_play_on_line_in_player(
+                                player, media_type, media_id,
+                                self._media_extras.get(media_id),
+                            )
+                        except Exception as err:
+                            raise HomeAssistantError(
+                                f"Cannot join: line-in player {player} rejected "
+                                f"playback: {err}"
+                            ) from err
                 for zone in added:
                     if zone in self.coordinator.data.zones:
                         self.coordinator.data.zones[zone].power = True
@@ -873,7 +938,19 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             self._queue = []
             self._queue_index = 0
             self.coordinator.recent_play.pop(self._zone, None)
+            # A line-in room (e.g. Gym) following another room's stream hears
+            # it through its own player; the leave source may be that same
+            # line input, so stop the player or the room keeps playing.
+            following = (
+                self._line_in_entity is not None
+                and self.coordinator.group_of(self._zone)[0] != self._zone
+            )
             self.coordinator.clear_group(self._zone)
+            if following:
+                try:
+                    await self._async_line_in_service("media_stop")
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Could not stop line-in player: %s", err)
             # Do not stop the renderer: the zone is isolated by its input and
             # another room may still need the same physical stream.
             self.coordinator.apply_optimistic()
@@ -919,11 +996,44 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
     @property
     def _line_in_source(self) -> int | None:
         """The amplifier source value of this zone's line input."""
-        config = LINE_IN_PLAYERS.get(self._zone)
+        return self._line_in_source_for(self._zone)
+
+    def _line_in_source_for(self, zone: int) -> int | None:
+        """The amplifier source value of any zone's line input."""
+        config = LINE_IN_PLAYERS.get(zone)
         if not config:
             return None
         source = config[0]
         return source if isinstance(source, int) else self._resolve_source(source)
+
+    def _group_line_in_players(self, exclude_self: bool = True) -> list[str]:
+        """Line-in players feeding other rooms of this zone's group."""
+        players: list[str] = []
+        for zone in self._group_zones:
+            if exclude_self and zone == self._zone:
+                continue
+            config = LINE_IN_PLAYERS.get(zone)
+            if config and config[1] not in players:
+                players.append(config[1])
+        return players
+
+    async def _async_play_on_line_in_player(
+        self, player: str, media_type: str, media_id: str, extra: dict | None
+    ) -> None:
+        """Start one line-in player (e.g. VLC) on the given media."""
+        if media_type != MediaType.MUSIC and not str(media_type).startswith("audio/"):
+            media_type = MediaType.MUSIC
+        data = {
+            "entity_id": player,
+            "media_content_type": media_type,
+            "media_content_id": media_id,
+        }
+        extra = _normalize_media_extra(extra)
+        if extra:
+            data["extra"] = extra
+        await self.hass.services.async_call(
+            "media_player", "play_media", data, blocking=True
+        )
 
     @property
     def _on_line_in(self) -> bool:
@@ -980,6 +1090,17 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             await self.hass.services.async_call(
                 "media_player", service, {"entity_id": entity, **data}, blocking=True
             )
+        # Grouped line-in rooms (e.g. Gym on VLC) follow play/pause/stop too.
+        if service in ("media_play", "media_pause", "media_stop"):
+            for player in self._group_line_in_players():
+                try:
+                    await self.hass.services.async_call(
+                        "media_player", service, {"entity_id": player, **data},
+                        blocking=True,
+                    )
+                except Exception as err:  # noqa: BLE001 - report, do not abort
+                    _LOGGER.warning("Line-in player %s: %s failed: %s",
+                                    player, service, err)
 
     # -- commands -----------------------------------------------------------
 
@@ -1653,6 +1774,15 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             raise HomeAssistantError(
                 f"No renderer accepted the media: {', '.join(failures)}"
             )
+
+        # Grouped line-in rooms (e.g. Gym on VLC) follow the same track.
+        for player in self._group_line_in_players():
+            try:
+                await self._async_play_on_line_in_player(
+                    player, media_type, media_id, kwargs.get("extra")
+                )
+            except Exception as err:  # noqa: BLE001 - report, do not abort
+                _LOGGER.error("Line-in player %s refused the media: %s", player, err)
 
         await self._async_restore_volume()
 
