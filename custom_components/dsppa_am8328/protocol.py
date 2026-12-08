@@ -215,6 +215,11 @@ def build_play_file(folder: str, track: str) -> bytes:
     """Build the 0x0037 payload: write marker, then two length-prefixed names."""
     f = folder.encode("utf-8")
     t = track.encode("utf-8")
+    if len(f) + len(t) + 3 > 255:
+        raise ProtocolError(
+            f"folder and track names are too long for one frame "
+            f"({len(f) + len(t) + 3} bytes)"
+        )
     return bytes((0x08, len(f))) + f + bytes((len(t),)) + t
 
 

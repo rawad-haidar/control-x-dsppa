@@ -14,8 +14,20 @@ CONF_LEAVE_SOURCE = "leave_source"   # source given to a zone leaving a group
 
 # Where a zone is parked when it leaves a group. A line input is the natural
 # choice: the zone stays powered and usable, but stops hearing the shared
-# renderer.
-DEFAULT_LEAVE_SOURCE = 0x51  # AUX1
+# renderer. It must NOT be an input that a line-in player feeds (see
+# LINE_IN_PLAYERS), or parked rooms would hear that player. AUX1 is cabled to
+# the server's audio jack (Gym's VLC), so the default is AUX2.
+DEFAULT_LEAVE_SOURCE = 0x52  # AUX2
+
+# Zones fed by an analogue line input instead of a DLNA renderer.
+#   zone number -> (amplifier source name or raw value, HA player wired to it)
+# Zone 1 (Gym) listens on AUX1, which is cabled to the server's audio jack.
+# Anything played to such a zone is handed to the player named here and the
+# zone is switched to that input. The zone is also taken off the shared DLNA
+# renderer, so it is never parked and never woken by the other rooms.
+LINE_IN_PLAYERS: dict[int, tuple[str | int, str]] = {
+    1: ("AUX1", "media_player.vlc_telnet"),
+}
 
 
 def dlna_key(zone: int) -> str:
@@ -171,3 +183,63 @@ SOURCE_SDUSB = 0x81
 def is_dlna_source(source: int) -> bool:
     """DLNA source reports use family 0xB0 (e.g. Saloon B2, Kitchen B3)."""
     return source & 0xF0 == 0xB0
+
+
+def resolve_source_name(name: str | int, aliases: dict[int, str]) -> int | None:
+    """Turn a source name (or raw value) into the amplifier's source byte.
+
+    Tries the amplifier's own alias table first (exact, then ignoring case),
+    then the network sources and the standard DSPPA table. The fallback
+    matters: the alias table is read once at start-up and may be empty if the
+    amplifier did not answer, or AUX1 may have been renamed in the app.
+    """
+    if isinstance(name, int):
+        return name
+    for value, alias in aliases.items():
+        if alias == name:
+            return value
+    folded = name.casefold()
+    for value, alias in aliases.items():
+        if alias and alias.casefold() == folded:
+            return value
+    for value, label in NETWORK_SOURCES.items():
+        if label.casefold() == folded:
+            return value
+    for label, value in SOURCES.items():
+        if label.casefold() == folded:
+            return value
+    return None
+
+
+def line_in_source_values(aliases: dict[int, str]) -> set[int]:
+    """Every amplifier input that a line-in player feeds."""
+    values = {
+        resolve_source_name(source, aliases)
+        for source, _player in LINE_IN_PLAYERS.values()
+    }
+    return {value for value in values if value is not None}
+
+
+def safe_leave_source(configured: int | None, aliases: dict[int, str]) -> int:
+    """The input to park zones on: silent, never DLNA, never a line-in input.
+
+    A configured value that collides with a line-in input (e.g. AUX1 while
+    Gym's VLC plays into AUX1) would make parked rooms hear that player, so
+    another input is used instead.
+    """
+    busy = line_in_source_values(aliases)
+
+    def usable(value: int | None) -> bool:
+        return (
+            value is not None
+            and value not in busy
+            and not is_dlna_source(value)
+            and value & RADIO_MASK != RADIO_BASE
+        )
+
+    if usable(configured):
+        return int(configured)
+    for candidate in (DEFAULT_LEAVE_SOURCE, *sorted(aliases), 0x52, 0x51, 0x41, 0x81):
+        if usable(candidate):
+            return candidate
+    return DEFAULT_LEAVE_SOURCE

@@ -61,6 +61,7 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         self.control_lock = asyncio.Lock()
         self._snapshot = Am8328Snapshot()
         self._static_loaded = False
+        self._static_attempts = 0
         self._text_cursor = 0
         self._track_ended: list = []
         # Zone grouping: leader zone -> member zones (leader included first).
@@ -77,7 +78,6 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         # is not restarted once per zone.
         self.renderer_started: dict[str, tuple[str, float]] = {}
         # Entity ids by zone, so grouping can translate between the two.
-        self.parked: set[int] = set()
         self.zone_entities: dict[int, str] = {}
         hub.set_now_playing_callback(self._handle_now_playing)
 
@@ -149,10 +149,23 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
             raise UpdateFailed(str(err)) from err
 
         if not self._static_loaded:
-            self._snapshot.names = await self.hub.async_get_zone_names()
-            self._snapshot.aliases = await self.hub.async_get_source_aliases()
-            self._snapshot.folders = await self.hub.async_get_folders()
-            self._static_loaded = True
+            # Names and source aliases rarely change, so they are read once -
+            # but only accepted once the amplifier actually answered. A lost
+            # UDP reply at start-up would otherwise leave rooms unnamed and
+            # line inputs (AUX1) unresolvable until the next restart.
+            names = await self.hub.async_get_zone_names()
+            aliases = await self.hub.async_get_source_aliases()
+            folders = await self.hub.async_get_folders()
+            if names:
+                self._snapshot.names = names
+            if aliases:
+                self._snapshot.aliases = aliases
+            if folders:
+                self._snapshot.folders = folders
+            # Give up retrying after a few polls, in case a table is simply
+            # empty on this amplifier - each retry costs a timeout.
+            self._static_attempts += 1
+            self._static_loaded = bool(names and aliases) or self._static_attempts >= 5
 
         # Play state and now-playing text are per-zone queries. Refresh a few
         # zones per cycle so a 12-zone system does not need 24 round trips

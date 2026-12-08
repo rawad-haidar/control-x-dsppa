@@ -40,6 +40,8 @@ from .const import (
     DOMAIN,
     airplay_key,
     dlna_key,
+    line_in_source_values,
+    safe_leave_source,
 )
 from .hub import Am8328Error, Am8328Hub
 
@@ -148,8 +150,9 @@ class Am8328OptionsFlow(OptionsFlow):
                         if user_input.get(airplay_key(zone))
                     },
                     CONF_AUTO_ACTIVATE: user_input.get(CONF_AUTO_ACTIVATE, True),
-                    CONF_LEAVE_SOURCE: int(
-                        user_input.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)
+                    CONF_LEAVE_SOURCE: safe_leave_source(
+                        int(user_input.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)),
+                        self._aliases(),
                     ),
                 }
             )
@@ -174,7 +177,10 @@ class Am8328OptionsFlow(OptionsFlow):
                 CONF_LEAVE_SOURCE,
                 description={
                     "suggested_value": str(
-                        options.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)
+                        safe_leave_source(
+                            int(options.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)),
+                            self._aliases(),
+                        )
                     )
                 },
             )
@@ -213,15 +219,23 @@ class Am8328OptionsFlow(OptionsFlow):
             },
         )
 
-    def _source_choices(self) -> dict[int, str]:
-        """Sources this amplifier reports, for the leave-group setting."""
+    def _aliases(self) -> dict[int, str]:
+        """The amplifier's source alias table, if the integration is running."""
         data = getattr(self.config_entry, "runtime_data", None)
-        choices: dict[int, str] = {}
         if data is not None and data.coordinator.data:
-            choices.update(data.coordinator.data.aliases)
-        if not choices:
-            choices = {0x81: "SD/USB", 0x41: "DVD", 0x51: "AUX1", 0x52: "AUX2"}
-        return choices
+            return dict(data.coordinator.data.aliases)
+        return {}
+
+    def _source_choices(self) -> dict[int, str]:
+        """Sources offered for the leave-group setting.
+
+        Inputs fed by a line-in player (e.g. AUX1 = Gym's VLC) are left out:
+        a room parked there would hear that player.
+        """
+        aliases = self._aliases()
+        choices = dict(aliases) or {0x81: "SD/USB", 0x41: "DVD", 0x51: "AUX1", 0x52: "AUX2"}
+        busy = line_in_source_values(aliases)
+        return {value: label for value, label in choices.items() if value not in busy}
 
     def _zones_and_names(self) -> tuple[list[int], dict[int, str]]:
         """Zone numbers and names, from the running integration if available."""
