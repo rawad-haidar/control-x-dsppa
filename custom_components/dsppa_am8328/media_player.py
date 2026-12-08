@@ -48,6 +48,7 @@ from .const import (
     CONF_AUTO_ACTIVATE,
     CONF_LEAVE_SOURCE,
     DEFAULT_LEAVE_SOURCE,
+    LINE_IN_PLAYERS,
     CONF_DLNA_ENTITIES,
     CONF_DLNA_ENTITY,
     MAX_STREAM_PAYLOAD,
@@ -57,9 +58,9 @@ from .const import (
     STEP_PREVIOUS,
     SOURCE_DLNA,
     is_dlna_source,
+    resolve_source_name,
+    safe_leave_source,
     SOURCE_SDUSB,
-    airplay_key,
-    dlna_key,
     STOP,
     source_label,
 )
@@ -100,16 +101,7 @@ ANNOUNCE_VOLUME = 0.5  # 50% volume for announcements
 RECENT_PLAY_WINDOW = 5.0  # seconds a zone counts as "just asked to play"
 RENDERER_DEDUPE_WINDOW = 3.0  # skip restarting a shared renderer within this
 
-# Zones fed by an analogue line input instead of a DLNA renderer.
-#   zone number -> (amplifier source name, Home Assistant player wired to it)
-# Zone 1 (Gym) listens on AUX1, which is cabled to the server's audio jack.
-# Anything played to such a zone is handed to the player named here and the
-# zone is switched to that input. The zone is also taken off the shared DLNA
-# renderer, so it is never parked and never woken by the other rooms.
-# The source may be the name shown in the zone's source list, or its raw value.
-LINE_IN_PLAYERS: dict[int, tuple[str | int, str]] = {
-    1: ("AUX1", "media_player.vlc_telnet"),
-}
+# Zones fed by an analogue line input: see LINE_IN_PLAYERS in const.py.
 LINE_IN_OWN_WINDOW = 30.0  # seconds a line-in start counts as this zone's own
 
 
@@ -327,7 +319,9 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         (None = leave this zone's input alone).
         """
         if zone in LINE_IN_PLAYERS and is_dlna_source(source):
-            return self._line_in_source_for(zone) or source
+            # No renderer: listen on the line input, or leave the zone alone
+            # if that input cannot be resolved.
+            return self._line_in_source_for(zone)
         if (
             zone not in LINE_IN_PLAYERS
             and not is_dlna_source(source)
@@ -914,11 +908,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         the shared programme while leaving the zone powered and usable.
         """
         async with self.coordinator.control_lock:
-            leave_source = int(
-                self._entry.options.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)
-            )
-            if is_dlna_source(leave_source):
-                raise HomeAssistantError("The leave source must be AUX, not Internet music")
+            leave_source = self._leave_source()
             # Confirm physical isolation before publishing the membership change.
             # A write acknowledgement alone does not prove the input changed.
             for attempt in range(3):
@@ -1001,16 +991,13 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
     def _line_in_source_for(self, zone: int) -> int | None:
         """The amplifier source value of any zone's line input."""
         config = LINE_IN_PLAYERS.get(zone)
-        if not config:
-            return None
-        source = config[0]
-        return source if isinstance(source, int) else self._resolve_source(source)
+        return self._resolve_source(config[0]) if config else None
 
-    def _group_line_in_players(self, exclude_self: bool = True) -> list[str]:
+    def _group_line_in_players(self) -> list[str]:
         """Line-in players feeding other rooms of this zone's group."""
         players: list[str] = []
         for zone in self._group_zones:
-            if exclude_self and zone == self._zone:
+            if zone == self._zone:
                 continue
             config = LINE_IN_PLAYERS.get(zone)
             if config and config[1] not in players:
@@ -1104,14 +1091,24 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
 
     # -- commands -----------------------------------------------------------
 
-    def _resolve_source(self, name: str) -> int | None:
-        for value, alias in self.coordinator.data.aliases.items():
-            if alias == name:
-                return value
-        for value, label in NETWORK_SOURCES.items():
-            if label == name:
-                return value
-        return None
+    def _resolve_source(self, name: str | int) -> int | None:
+        return resolve_source_name(name, self.coordinator.data.aliases)
+
+    def _leave_source(self) -> int:
+        """Where zones are parked: the configured input, unless a line-in
+        player feeds it (then parked rooms would hear that player)."""
+        configured = self._entry.options.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)
+        configured = int(configured) if configured is not None else None
+        source = safe_leave_source(configured, self.coordinator.data.aliases)
+        if source != configured and not getattr(self.coordinator, "_leave_warned", False):
+            self.coordinator._leave_warned = True
+            _LOGGER.warning(
+                "Leave source %s is a line-in input or not usable; parking zones "
+                "on %s instead. Pick another input in the integration options.",
+                f"{configured:#04x}" if configured is not None else None,
+                f"{source:#04x}",
+            )
+        return source
 
     async def _async_run(self, coro, description: str) -> None:
         try:
@@ -1566,16 +1563,21 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         except Am8328Error:
             pass
 
-        # Play the announcement
+        # Play the announcement. _async_play_item records what it plays as this
+        # zone's last media; an announcement must not replace the music, or a
+        # later join would replay the announcement to the other rooms.
+        saved_last = (self._last_media_type, self._last_media_id)
         try:
             await self._async_play_item(media_type, media_id, **kwargs)
-        except Exception as err:
+        except Exception:
             # Restore volume even if playback fails
             try:
                 await self.coordinator.hub.async_set_volume(self._zone, saved_volume)
             except Am8328Error:
                 pass
             raise
+        finally:
+            self._last_media_type, self._last_media_id = saved_last
 
         # Wait for it to finish by watching the linked player
         renderer = self._linked_state()
@@ -1648,9 +1650,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
 
     async def _async_park_siblings(self) -> None:
         """Switch sibling zones to a silent source so only this zone is heard."""
-        leave_source = int(
-            self._entry.options.get(CONF_LEAVE_SOURCE, DEFAULT_LEAVE_SOURCE)
-        )
+        leave_source = self._leave_source()
         group_zones = set(self.coordinator.group_of(self._zone))
 
         now = time.monotonic()

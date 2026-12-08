@@ -35,6 +35,7 @@ from .const import (
 )
 from .protocol import (
     Frame,
+    ProtocolError,
     parse_now_playing,
     build_play_file,
     build_play_url,
@@ -273,10 +274,16 @@ class Am8328Hub:
         return tracks
 
     async def async_play_file(self, folder: str, track: str) -> None:
-        payload = build_play_file(folder, track)
+        try:
+            payload = build_play_file(folder, track)
+        except ProtocolError as err:
+            raise Am8328Error(str(err)) from err
         await self.async_write(CMD_PLAY_FILE, TARGET_SYSTEM, payload)
 
     async def async_play_url(self, name: str, url: str) -> None:
         """Play any HTTP stream, using the same command the app uses for radio."""
-        payload = build_play_url(name, url)
+        try:
+            payload = build_play_url(name, url)
+        except ProtocolError as err:
+            raise Am8328Error(str(err)) from err
         await self.async_write(CMD_PLAY_URL, TARGET_SYSTEM, payload)

@@ -17,7 +17,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from . import Am8328ConfigEntry, Am8328Coordinator
 from .const import (
     TONE_DB_PER_STEP,
-    TONE_FLAT,
     TONE_MAX,
     TONE_MIN,
     db_to_tone,
@@ -97,14 +96,6 @@ class Am8328Tone(CoordinatorEntity[Am8328Coordinator], NumberEntity):
         if state is None:
             return
         raw = db_to_tone(value)
-
-        # 0x002F carries both values, so send the other one unchanged.
-        if self._kind == "treble":
-            treble, bass = raw, state.bass
-            state.treble = raw
-        else:
-            treble, bass = state.treble, raw
-            state.bass = raw
 
         # Apply to every zone playing with this one, so a group stays matched.
         zones = self.coordinator.group_of(self._zone)
