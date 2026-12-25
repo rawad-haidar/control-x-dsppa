@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.14
+
+- Fix "Zone N did not switch" when the leave source is SD/USB: the amplifier reports that input as 0xD1, which was taken for a refusal. Leaving a group and parking rooms are also faster, because they no longer wait for a reply that never comes.
+- Say clearly when the DLNA player is unavailable, before any room is switched, instead of leaving the rooms silent.
+- Undo the playback changes of 1.0.12, which could make a stop fail with an error, and so block Music Assistant from starting new music, when the amplifier did not confirm an input change. Play, stop, join and leave work as in 1.0.11 again. The volume sync switch of 1.0.13 stays.
+- Add a diagnostics download (Settings, Devices & services, Control-X, three dots, Download diagnostics) with the room states, the linked players and the latest commands and amplifier replies, to find out why a room is silent. Logins and query strings are removed from stream addresses.
+
 ## 1.0.13
 
 - New **Sync group volume** switch on the amplifier's device, off by default. With it on, changing the volume of any grouped room, or Music Assistant's group slider, sets every room in the group to the same level. With it off, each room keeps its own level as before. The choice is kept after a restart.

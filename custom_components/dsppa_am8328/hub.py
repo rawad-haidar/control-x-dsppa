@@ -49,12 +49,17 @@ from .protocol import (
     parse_source_list,
     parse_state,
 )
+from .trace import Trace
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class Am8328Error(Exception):
     """A command failed or the amplifier did not answer."""
+
+
+# Writes worth recording for diagnostics; volume and tone would drown them.
+TRACED_WRITES = {CMD_SOURCE: "source", CMD_POWER: "power", CMD_PLAY_STATE: "play state"}
 
 
 class _Protocol(asyncio.DatagramProtocol):
@@ -89,6 +94,8 @@ class Am8328Hub:
         self._seq = 1
         self._lock = asyncio.Lock()
         self._on_now_playing: Callable[[int, str, int], None] | None = None
+        self.trace = Trace()
+        self._reported: dict[int, tuple[str, bool]] = {}
 
     def set_now_playing_callback(
         self, callback: "Callable[[int, str, int], None] | None"
@@ -146,12 +153,19 @@ class Am8328Hub:
         device acknowledged; the caller can still trust the next state poll,
         because commands usually take effect even when the reply is lost.
         """
+        traced = TRACED_WRITES.get(cmd)
         for attempt in range(attempts):
             if await self.async_send(cmd, target, data) is not None:
+                if traced:
+                    self.trace.add(f"sent {traced}", zone=target, value=data[-1:].hex(),
+                                   tries=attempt + 1)
                 return True
             _LOGGER.debug(
                 "No ack for %s (attempt %d/%d)", f"{cmd:#06x}", attempt + 1, attempts
             )
+        if traced:
+            self.trace.add(f"sent {traced}", zone=target, value=data[-1:].hex(),
+                           tries=attempts, result="not acknowledged")
         return False
 
     async def async_send(
@@ -196,8 +210,15 @@ class Am8328Hub:
         """One frame carrying source, volume, power and tone for every zone."""
         data = await self.async_send(CMD_STATE, TARGET_ALL, b"", use_seq=False)
         if data is None:
+            self.trace.add("no reply to state query")
             raise Am8328Error("no reply to state query")
-        return parse_state(data)
+        zones = parse_state(data)
+        for zone, state in zones.items():
+            now = (f"{state.source:#04x}", state.power)
+            if self._reported.get(zone) != now:
+                self._reported[zone] = now
+                self.trace.add("amplifier reports", zone=zone, source=now[0], power=now[1])
+        return zones
 
     async def async_get_zone_names(self) -> dict[int, str]:
         data = await self.async_send(
