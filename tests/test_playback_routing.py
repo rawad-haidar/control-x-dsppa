@@ -247,3 +247,124 @@ async def test_other_rooms_on_the_renderer_are_parked(rig):
     await rig.play(POOL, URL + "2")
     assert rig.heard(POOL) == URL + "2"
     assert rig.heard(BAR) is None
+
+
+def set_volumes(rig, volumes: dict[int, int]) -> None:
+    for zone, level in volumes.items():
+        rig.hub.zones[zone].volume = level
+        rig.coordinator.data.zones[zone].volume = level
+
+
+def volumes(rig, *zones: int) -> list[int]:
+    return [rig.hub.zones[z].volume for z in zones]
+
+
+@scenario
+async def test_group_slider_keeps_each_rooms_level(rig):
+    """Music Assistant sends every grouped room its own level at once."""
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20})
+    await asyncio.gather(
+        *(
+            rig.rooms[zone].async_set_volume_level(level)
+            for zone, level in ((POOL, 0.78), (BAR, 0.62), (BBQ, 0.56))
+        )
+    )
+    assert volumes(rig, POOL, BAR, BBQ) == [78, 62, 56]
+
+
+@scenario
+async def test_room_volume_leaves_the_group_alone(rig):
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20})
+    await rig.rooms[BAR].async_set_volume_level(0.4)
+    await rig.rooms[BBQ].async_volume_up()
+    await rig.rooms[POOL].async_volume_down()
+    assert volumes(rig, POOL, BAR, BBQ) == [55, 40, 25]
+
+
+def slow_amplifier(rig, delay: float) -> None:
+    """Report volume changes only after a delay, like the real amplifier can."""
+
+    async def set_volume(zone, level):
+        def apply() -> None:
+            rig.hub.zones[zone].volume = level
+
+        asyncio.get_running_loop().call_later(delay, apply)
+
+    rig.hub.async_set_volume = set_volume
+
+
+def record_shown_volume(rig, *zones: int) -> dict[int, list[int]]:
+    """Collect every level the rooms publish to Home Assistant."""
+    shown: dict[int, list[int]] = {z: [] for z in zones}
+    for zone in zones:
+        room = rig.rooms[zone]
+
+        def write(room=room, levels=shown[zone]) -> None:
+            level = round(room.volume_level * 100)
+            if not levels or levels[-1] != level:
+                levels.append(level)
+
+        room.async_write_ha_state = write
+    return shown
+
+
+async def poll_during(rig, commands) -> None:
+    """Refresh from the amplifier continuously while the commands run."""
+    task = asyncio.gather(*commands)
+    await asyncio.sleep(0)  # let the commands start before the first reading
+    while not task.done():
+        rig.coordinator.async_set_updated_data(await rig.coordinator._async_update_data())
+        await asyncio.sleep(0.03)
+    await task
+    rig.coordinator.async_set_updated_data(await rig.coordinator._async_update_data())
+
+
+@scenario
+async def test_old_readings_do_not_move_the_slider_back(rig):
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20})
+    slow_amplifier(rig, 0.3)
+    shown = record_shown_volume(rig, POOL, BAR, BBQ)
+    targets = {POOL: 78, BAR: 62, BBQ: 56}
+    await poll_during(
+        rig, [rig.rooms[z].async_set_volume_level(v / 100) for z, v in targets.items()]
+    )
+    assert shown == {z: [v] for z, v in targets.items()}
+
+
+@scenario
+async def test_dragging_the_slider_never_shows_an_earlier_step(rig):
+    set_volumes(rig, {POOL: 20})
+    slow_amplifier(rig, 0.1)
+    room = rig.rooms[POOL]
+    requested = 20
+    behind: list[tuple[int, int]] = []  # (shown, where the slider was put)
+
+    def write() -> None:
+        shown = round(room.volume_level * 100)
+        if shown != requested:
+            behind.append((shown, requested))
+
+    room.async_write_ha_state = write
+
+    async def move(wait: float, level: int) -> None:
+        nonlocal requested
+        await asyncio.sleep(wait)
+        requested = level
+        await room.async_set_volume_level(level / 100)
+
+    steps = [30, 40, 50, 60, 70]
+    await poll_during(rig, [move(0.05 * i, v) for i, v in enumerate(steps)])
+    assert behind == []
+    assert round(room.volume_level * 100) == rig.hub.zones[POOL].volume == 70
+
+
+@scenario
+async def test_unconfirmed_volume_shows_the_real_level(rig):
+    set_volumes(rig, {POOL: 20})
+    slow_amplifier(rig, 60)
+    with pytest.raises(Exception, match="not confirmed"):
+        await rig.rooms[POOL].async_set_volume_level(0.7)
+    assert rig.rooms[POOL].volume_level == 0.2
