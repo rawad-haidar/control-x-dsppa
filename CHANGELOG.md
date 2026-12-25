@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.10
+
+- Fix rooms staying silent while their DLNA renderer plays: starting playback now checks with the amplifier that each room really switched on and moved to DLNA, and repeats the command if it did not. Before, the command was sent once, or skipped when the integration wrongly believed the room was already on DLNA. A warning is logged if a room still does not switch.
+- Fix "Zone N did not switch to the leave source" when a room leaves a group: the amplifier gets more time to report the change, another unused input (AUX2 or DVD) is tried if it does not take the leave source, and any silent input is accepted. The error now says which source the amplifier reports. Parking rooms uses the same check.
+- Playing to Gym while DLNA rooms (Pool, BBQ, Pergola, Bar) are grouped with it now also plays on their DLNA renderer; pause, play and stop follow too.
+- Rooms joining Gym while it plays go to their own DLNA renderer instead of Gym's AUX1 input, when the stream address is known.
+
 ## 1.0.9
 
 - Fix rooms that leave a group (or are parked) still hearing music: the leave input defaulted to AUX1, which is Gym's VLC input. The default is now AUX2, a leave input that collides with a line-in input is replaced automatically (with a log warning), and line-in inputs are no longer offered in the options.
