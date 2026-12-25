@@ -85,6 +85,7 @@ class FakeHub:
 class Rig:
     async def start(self, config_dir) -> "Rig":
         self.hass = hass = HomeAssistant(str(config_dir))
+        self.tasks: list[asyncio.Future] = []
         frame.async_setup(hass)
         # Only some Home Assistant versions have, and need, these.
         for registry in (dr, er):
@@ -118,6 +119,19 @@ class Rig:
         hass.services.async_register("media_player", "play_media", play_media)
         hass.services.async_register("media_player", "media_pause", pause)
 
+        async def stop(call) -> None:
+            hass.states.async_set(call.data["entity_id"], "idle")
+
+        async def resume(call) -> None:
+            if self.resumable:
+                hass.states.async_set(
+                    call.data["entity_id"], "playing", {"media_content_id": URL}
+                )
+
+        self.resumable = True
+        hass.services.async_register("media_player", "media_stop", stop)
+        hass.services.async_register("media_player", "media_play", resume)
+
         async def update_entity(call) -> None:
             """The fake players are always up to date."""
 
@@ -128,6 +142,7 @@ class Rig:
             title="ControlX",
             options={"dlna_entities": {str(z): RENDERER for z in ZONES}},
             runtime_data=SimpleNamespace(amp_device_id=None),
+            async_create_background_task=self.background,
         )
         self.rooms = {}
         for zone in ZONES:
@@ -138,6 +153,12 @@ class Rig:
             await room.async_added_to_hass()
             self.rooms[zone] = room
         return self
+
+    def background(self, hass, coro, name):
+        self.tasks.append(asyncio.ensure_future(coro))
+
+    async def settle(self) -> None:
+        await asyncio.gather(*self.tasks)
 
     async def play(self, zone: int, url: str = URL) -> None:
         await self.rooms[zone].async_play_media("music", url)
@@ -368,3 +389,72 @@ async def test_unconfirmed_volume_shows_the_real_level(rig):
     with pytest.raises(Exception, match="not confirmed"):
         await rig.rooms[POOL].async_set_volume_level(0.7)
     assert rig.rooms[POOL].volume_level == 0.2
+
+
+def interrupt_on_input_change(rig) -> None:
+    """The shared player stops whenever a room moves on or off it."""
+    set_source = rig.hub.async_set_source
+
+    async def interrupting(zone, source):
+        before = rig.hub.zones[zone].source
+        await set_source(zone, source)
+        if rig.hub.zones[zone].source != before:
+            rig.hass.states.async_set(RENDERER, "idle")
+
+    rig.hub.async_set_source = interrupting
+
+
+@scenario
+async def test_music_survives_rooms_joining_and_leaving(rig):
+    await rig.play(POOL)
+    interrupt_on_input_change(rig)
+    await rig.join(POOL, BAR)
+    await rig.settle()
+    assert rig.heard(POOL) == rig.heard(BAR) == URL
+    await rig.rooms[BAR].async_unjoin_player()
+    await rig.settle()
+    assert rig.heard(POOL) == URL
+    assert rig.heard(BAR) is None
+
+
+@scenario
+async def test_stream_is_restarted_when_resuming_fails(rig):
+    await rig.play(POOL)
+    interrupt_on_input_change(rig)
+    rig.resumable = False
+    await rig.join(POOL, BAR)
+    await rig.settle()
+    assert rig.heard(POOL) == rig.heard(BAR) == URL
+
+
+@scenario
+async def test_music_stopped_on_purpose_is_not_resumed(rig):
+    await rig.play(POOL)
+    await rig.join(POOL, BAR)
+    await rig.rooms[POOL].async_media_stop()
+    await rig.settle()
+    assert rig.heard(POOL) is None
+
+
+@scenario
+async def test_lead_room_leaves_and_hands_over(rig):
+    """Music Assistant stops the lead room, then plays on a remaining one."""
+    await rig.play(POOL)
+    await rig.join(POOL, BAR)
+    await rig.rooms[POOL].async_media_stop()
+    await rig.rooms[POOL].async_unjoin_player()
+    await rig.play(BAR, URL + "2")
+    await rig.settle()
+    assert rig.heard(BAR) == URL + "2"
+    assert rig.heard(POOL) is None
+
+
+@scenario
+async def test_stopping_a_room_outside_the_group_keeps_the_player(rig):
+    await rig.play(POOL)
+    rig.hub.zones[BAR].power = True
+    rig.hub.zones[BAR].source = 0xB0 | BAR
+    rig.coordinator.async_set_updated_data(await rig.coordinator._async_update_data())
+    await rig.rooms[BAR].async_media_stop()
+    assert rig.heard(BAR) is None
+    assert rig.heard(POOL) == URL

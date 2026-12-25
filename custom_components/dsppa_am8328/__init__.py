@@ -77,6 +77,9 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         # Last media started per renderer, so a renderer shared by several zones
         # is not restarted once per zone.
         self.renderer_started: dict[str, tuple[str, float]] = {}
+        # Counts play, pause and stop requests, so that a renderer stopped on
+        # purpose is never resumed.
+        self.transport_count = 0
         # Entity ids by zone, so grouping can translate between the two.
         self.zone_entities: dict[int, str] = {}
         hub.set_now_playing_callback(self._handle_now_playing)
