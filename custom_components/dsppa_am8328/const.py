@@ -185,6 +185,17 @@ def is_dlna_source(source: int) -> bool:
     return source & 0xF0 == 0xB0
 
 
+def same_input(reported: int, wanted: int) -> bool:
+    """Whether the amplifier's reported source is the input that was asked for.
+
+    Network and card sources report a zone or station in the low nibble, so
+    only their family counts. AUX1 and AUX2 share a family and must match.
+    """
+    if wanted & 0xF0 in (0x80, 0xB0, 0xC0):
+        return reported & 0xF0 == wanted & 0xF0
+    return reported == wanted
+
+
 def resolve_source_name(name: str | int, aliases: dict[int, str]) -> int | None:
     """Turn a source name (or raw value) into the amplifier's source byte.
 
@@ -243,3 +254,16 @@ def safe_leave_source(configured: int | None, aliases: dict[int, str]) -> int:
         if usable(candidate):
             return candidate
     return DEFAULT_LEAVE_SOURCE
+
+
+# Line inputs that can stand in when a zone does not take the leave source.
+SILENT_INPUTS = (0x52, 0x41)  # AUX2, DVD
+
+
+def is_silent_input(source: int, aliases: dict[int, str]) -> bool:
+    """Whether a zone on this input hears neither a network stream, the card,
+    nor a line-in player - only whatever is plugged into that input."""
+    return (
+        source & 0xF0 in (0x20, 0x30, 0x40, 0x50, 0x60)
+        and source not in line_in_source_values(aliases)
+    )
