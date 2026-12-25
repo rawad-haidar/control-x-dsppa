@@ -25,6 +25,7 @@ from homeassistant.helpers import frame  # noqa: E402
 from custom_components.dsppa_am8328 import Am8328Coordinator  # noqa: E402
 from custom_components.dsppa_am8328.media_player import Am8328Zone  # noqa: E402
 from custom_components.dsppa_am8328.protocol import ZoneState  # noqa: E402
+from custom_components.dsppa_am8328.trace import Trace, short_url  # noqa: E402
 
 RENDERER = "media_player.shared_renderer"
 VLC = "media_player.vlc_telnet"
@@ -43,6 +44,7 @@ class FakeHub:
             for z in ZONES
         }
         self.lost_source_writes = 0
+        self.trace = Trace()
         self.refused: set[tuple[int, int]] = set()  # (zone, source)
 
     def set_now_playing_callback(self, callback) -> None:
@@ -79,13 +81,14 @@ class FakeHub:
         if (zone, source) in self.refused:
             return
         # DLNA is reported back with the zone in the low nibble.
-        self.zones[zone].source = 0xB0 | zone if source == DLNA else source
+        # SD/USB is reported back as the file player.
+        reported = {DLNA: 0xB0 | zone, 0x81: 0xD1}
+        self.zones[zone].source = reported.get(source, source)
 
 
 class Rig:
     async def start(self, config_dir) -> "Rig":
         self.hass = hass = HomeAssistant(str(config_dir))
-        self.tasks: list[asyncio.Future] = []
         frame.async_setup(hass)
         # Only some Home Assistant versions have, and need, these.
         for registry in (dr, er):
@@ -123,12 +126,10 @@ class Rig:
             hass.states.async_set(call.data["entity_id"], "idle")
 
         async def resume(call) -> None:
-            if self.resumable:
-                hass.states.async_set(
-                    call.data["entity_id"], "playing", {"media_content_id": URL}
-                )
+            hass.states.async_set(
+                call.data["entity_id"], "playing", {"media_content_id": URL}
+            )
 
-        self.resumable = True
         hass.services.async_register("media_player", "media_stop", stop)
         hass.services.async_register("media_player", "media_play", resume)
 
@@ -137,12 +138,11 @@ class Rig:
 
         hass.services.async_register("homeassistant", "update_entity", update_entity)
 
-        entry = SimpleNamespace(
+        self.entry = entry = SimpleNamespace(
             entry_id="e",
             title="ControlX",
             options={"dlna_entities": {str(z): RENDERER for z in ZONES}},
             runtime_data=SimpleNamespace(amp_device_id=None),
-            async_create_background_task=self.background,
         )
         self.rooms = {}
         for zone in ZONES:
@@ -153,12 +153,6 @@ class Rig:
             await room.async_added_to_hass()
             self.rooms[zone] = room
         return self
-
-    def background(self, hass, coro, name):
-        self.tasks.append(asyncio.ensure_future(coro))
-
-    async def settle(self) -> None:
-        await asyncio.gather(*self.tasks)
 
     async def play(self, zone: int, url: str = URL) -> None:
         await self.rooms[zone].async_play_media("music", url)
@@ -392,48 +386,11 @@ async def test_unconfirmed_volume_shows_the_real_level(rig):
     assert rig.rooms[POOL].volume_level == 0.2
 
 
-def interrupt_on_input_change(rig) -> None:
-    """The shared player stops whenever a room moves on or off it."""
-    set_source = rig.hub.async_set_source
-
-    async def interrupting(zone, source):
-        before = rig.hub.zones[zone].source
-        await set_source(zone, source)
-        if rig.hub.zones[zone].source != before:
-            rig.hass.states.async_set(RENDERER, "idle")
-
-    rig.hub.async_set_source = interrupting
-
-
-@scenario
-async def test_music_survives_rooms_joining_and_leaving(rig):
-    await rig.play(POOL)
-    interrupt_on_input_change(rig)
-    await rig.join(POOL, BAR)
-    await rig.settle()
-    assert rig.heard(POOL) == rig.heard(BAR) == URL
-    await rig.rooms[BAR].async_unjoin_player()
-    await rig.settle()
-    assert rig.heard(POOL) == URL
-    assert rig.heard(BAR) is None
-
-
-@scenario
-async def test_stream_is_restarted_when_resuming_fails(rig):
-    await rig.play(POOL)
-    interrupt_on_input_change(rig)
-    rig.resumable = False
-    await rig.join(POOL, BAR)
-    await rig.settle()
-    assert rig.heard(POOL) == rig.heard(BAR) == URL
-
-
 @scenario
 async def test_music_stopped_on_purpose_is_not_resumed(rig):
     await rig.play(POOL)
     await rig.join(POOL, BAR)
     await rig.rooms[POOL].async_media_stop()
-    await rig.settle()
     assert rig.heard(POOL) is None
 
 
@@ -445,20 +402,8 @@ async def test_lead_room_leaves_and_hands_over(rig):
     await rig.rooms[POOL].async_media_stop()
     await rig.rooms[POOL].async_unjoin_player()
     await rig.play(BAR, URL + "2")
-    await rig.settle()
     assert rig.heard(BAR) == URL + "2"
     assert rig.heard(POOL) is None
-
-
-@scenario
-async def test_stopping_a_room_outside_the_group_keeps_the_player(rig):
-    await rig.play(POOL)
-    rig.hub.zones[BAR].power = True
-    rig.hub.zones[BAR].source = 0xB0 | BAR
-    rig.coordinator.async_set_updated_data(await rig.coordinator._async_update_data())
-    await rig.rooms[BAR].async_media_stop()
-    assert rig.heard(BAR) is None
-    assert rig.heard(POOL) == URL
 
 
 @scenario
@@ -542,3 +487,55 @@ async def test_sync_switch_starts_off_and_is_remembered(rig):
     assert switch.is_on is rig.coordinator.volume.sync is True
     await switch.async_turn_off()
     assert rig.coordinator.volume.sync is False
+
+
+@scenario
+async def test_stop_then_play_when_the_amplifier_refuses_inputs(rig):
+    """Music Assistant stops a room before playing; that must never fail."""
+    for zone in (BAR, POOL):
+        rig.hub.zones[zone].power = True
+        rig.hub.zones[zone].source = 0xB0 | zone
+        rig.hub.refused |= {(zone, AUX2), (zone, 0x41)}
+    rig.coordinator.async_set_updated_data(await rig.coordinator._async_update_data())
+    await rig.rooms[POOL].async_media_stop()
+    assert rig.hass.states.get(RENDERER).state == "idle"
+    await rig.play(POOL)
+    assert rig.heard(POOL) == URL
+
+
+@scenario
+async def test_commands_are_recorded_for_diagnostics(rig):
+    await rig.play(POOL, "http://user:pw@ma.local/a.flac?token=1")
+    events = rig.coordinator.trace.as_list()
+    assert [e["event"] for e in events] == ["play_media start", "play_media end"]
+    assert events[0]["arg1"] == "http://ma.local/a.flac"
+    assert events[1]["result"] == "ok"
+
+
+def test_short_url_keeps_other_values():
+    assert short_url("media-source://x/y?z=1") == "media-source://x/y"
+    assert short_url("folder|track") == "folder|track"
+    assert short_url(None) is None
+
+
+@scenario
+async def test_leave_source_sdusb_is_recognised(rig):
+    """Seen on the real amplifier: 0x81 is reported back as 0xD1."""
+    rig.entry.options["leave_source"] = 0x81
+    await rig.play(POOL)
+    await rig.join(POOL, BAR)
+    await rig.rooms[BAR].async_unjoin_player()
+    assert rig.hub.zones[BAR].source == 0xD1  # not moved on to another input
+    assert rig.heard(BAR) is None
+    assert rig.heard(POOL) == URL
+
+
+@scenario
+async def test_unavailable_renderer_is_reported_before_switching_rooms(rig):
+    await rig.play(POOL)
+    rig.hass.states.async_set(RENDERER, "unavailable")
+    rig.coordinator.recent_play.clear()
+    before = copy.deepcopy(rig.hub.zones)
+    with pytest.raises(Exception, match="is unavailable"):
+        await rig.play(BAR, URL + "2")
+    assert rig.hub.zones == before

@@ -69,6 +69,7 @@ from .const import (
 )
 from .entity import zone_device_info
 from .hub import Am8328Error
+from .trace import traced
 
 FEATURES = (
     MediaPlayerEntityFeature.TURN_ON
@@ -106,8 +107,6 @@ RENDERER_DEDUPE_WINDOW = 3.0  # skip restarting a shared renderer within this
 WAKE_ATTEMPTS = 3  # times a zone is told to switch before giving up
 # Waits before each read-back; the amplifier can report a change late.
 SETTLE_DELAYS = (0.2, 0.5, 1.0)
-# When to check that a renderer survived a room joining or leaving it.
-KEEP_PLAYING_CHECKS = (1.0, 2.0, 3.0)
 
 # Zones fed by an analogue line input: see LINE_IN_PLAYERS in const.py.
 LINE_IN_OWN_WINDOW = 30.0  # seconds a line-in start counts as this zone's own
@@ -681,6 +680,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         entities = self.coordinator.zone_entities
         return [entities[z] for z in members if z in entities]
 
+    @traced
     async def async_join_players(self, group_members: list[str]) -> None:
         """Group other zones with this one, starting audio immediately."""
         entities = self.coordinator.zone_entities
@@ -701,10 +701,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             # play on their own DLNA renderer.
             or (self._line_in_playing(leader) and self._group_stream(leader))
         ):
-            playing = self._playing_renderers()
-            transport = self.coordinator.transport_count
             await self._async_join_dlna(existing, added)
-            self._keep_playing(playing, transport)
             return
 
         existing_renderers = set(self._group_renderers())
@@ -784,86 +781,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 _LOGGER.debug("Started media on %s for zone %s", entity, zone)
             except Exception as err:
                 _LOGGER.error("Failed to start media on %s: %s", entity, err)
-
-    def _playing_renderers(self) -> dict[str, tuple[str, str] | None]:
-        """This group's renderers that are playing now, with their stream."""
-        playing: dict[str, tuple[str, str] | None] = {}
-        for entity in self._group_renderers():
-            state = self.hass.states.get(entity)
-            if state is None or state.state != MediaPlayerState.PLAYING:
-                continue
-            uri = state.attributes.get("media_content_id")
-            playing[entity] = (
-                (state.attributes.get("media_content_type") or MediaType.MUSIC, uri)
-                if uri else None
-            )
-        return playing
-
-    def _keep_playing(self, playing: dict, transport: int) -> None:
-        """Watch renderers that must survive a room joining or leaving."""
-        for entity, media in playing.items():
-            self._entry.async_create_background_task(
-                self.hass,
-                self._async_keep_playing(entity, media, transport),
-                f"dsppa_am8328 keep {entity} playing",
-            )
-
-    async def _async_keep_playing(
-        self, entity: str, media: tuple[str, str] | None, transport: int
-    ) -> None:
-        """Resume a renderer that stopped because a room changed input.
-
-        Rooms share one network player in the amplifier, and switching one
-        room's input can interrupt it for the rooms still listening. Any play,
-        pause or stop sent since then wins: that stop was asked for.
-        """
-        resumed = False
-        for delay in KEEP_PLAYING_CHECKS:
-            await asyncio.sleep(delay)
-            if self.coordinator.transport_count != transport:
-                return
-            if not any(
-                state.power
-                and is_dlna_source(state.source)
-                and self._renderer_for_zone(zone) == entity
-                for zone, state in self.coordinator.data.zones.items()
-            ):
-                return
-            try:
-                await self.hass.services.async_call(
-                    "homeassistant", "update_entity", {"entity_id": entity}, blocking=True
-                )
-                state = self.hass.states.get(entity)
-                if (
-                    self.coordinator.transport_count != transport
-                    or state is None
-                    or state.state not in ("idle", "paused", "off", "on")
-                ):
-                    continue
-                if not resumed:
-                    resumed = True
-                    _LOGGER.warning(
-                        "%s went to %s when a room joined or left; resuming it",
-                        entity, state.state,
-                    )
-                    await self.hass.services.async_call(
-                        "media_player", "media_play", {"entity_id": entity}, blocking=True
-                    )
-                elif media:
-                    _LOGGER.warning("%s did not resume; restarting its stream", entity)
-                    await self.hass.services.async_call(
-                        "media_player", "play_media",
-                        {
-                            "entity_id": entity,
-                            "media_content_type": media[0],
-                            "media_content_id": media[1],
-                            "extra": dict(self._media_extras.get(media[1], {})),
-                        },
-                        blocking=True,
-                    )
-                    return
-            except Exception as err:  # noqa: BLE001 - report, try the next step
-                _LOGGER.warning("Could not resume %s: %s", entity, err)
 
     def _line_in_playing(self, zone: int) -> bool:
         """Whether a line-in zone is listening to its player, and it is active."""
@@ -1053,6 +970,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 )
         return None
 
+    @traced
     async def async_unjoin_player(self) -> None:
         """Leave the group and stop hearing its audio.
 
@@ -1061,8 +979,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         to a line input instead - configurable in the options - which silences
         the shared programme while leaving the zone powered and usable.
         """
-        playing = self._playing_renderers()
-        transport = self.coordinator.transport_count
         async with self.coordinator.control_lock:
             # Confirm physical isolation before publishing the membership change.
             # A write acknowledgement alone does not prove the input changed.
@@ -1094,7 +1010,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             # Do not stop the renderer: the zone is isolated by its input and
             # another room may still need the same physical stream.
             self.coordinator.apply_optimistic()
-        self._keep_playing(playing, transport)
 
     @property
     def _dlna_entity(self) -> str | None:
@@ -1292,13 +1207,14 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                     source = pending[zone] = actual[zone].source
                     if zone in self.coordinator.data.zones:
                         self.coordinator.data.zones[zone].source = source
-                    if is_silent_input(source, aliases):
+                    if same_input(source, candidate) or is_silent_input(source, aliases):
                         del pending[zone]
                 if not pending:
                     return {}
             _LOGGER.warning(
                 "Zones did not switch to input %#04x; the amplifier reports %s",
-                candidate, pending,
+                candidate,
+                {z: None if s is None else f"{s:#04x}" for z, s in pending.items()},
             )
         return pending
 
@@ -1310,9 +1226,11 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         self.coordinator.apply_optimistic()
         await self.coordinator.async_request_refresh()
 
+    @traced
     async def async_turn_on(self) -> None:
         await self._async_set_power(True, "turn on")
 
+    @traced
     async def async_turn_off(self) -> None:
         await self._async_set_power(False, "turn off")
 
@@ -1338,6 +1256,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
     async def async_volume_down(self) -> None:
         await self.coordinator.volume.async_step(self._zone, -VOLUME_STEP)
 
+    @traced
     async def async_select_source(self, source: str) -> None:
         value = self._resolve_source(source)
         if value is None:
@@ -1352,31 +1271,22 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
 
     # -- transport ----------------------------------------------------------
 
+    @traced
     async def async_media_play(self) -> None:
         await self._async_playback(PLAY, "play")
 
+    @traced
     async def async_media_pause(self) -> None:
         await self._async_playback(PAUSE, "pause")
 
+    @traced
     async def async_media_stop(self) -> None:
         # Stop means stop - drop the queue so it does not roll on.
         self._queue = []
         self._queue_index = 0
         await self._async_playback(STOP, "stop")
 
-    def _others_on_renderer(self) -> list[int]:
-        """Rooms outside this group that are listening to its renderers."""
-        renderers = self._group_renderers()
-        return [
-            zone for zone, state in self.coordinator.data.zones.items()
-            if zone not in self._group_zones
-            and state.power
-            and is_dlna_source(state.source)
-            and self._renderer_for_zone(zone) in renderers
-        ]
-
     async def _async_playback(self, state: int, description: str) -> None:
-        self.coordinator.transport_count += 1
         # When the zone is listening to its own DLNA renderer, transport has to
         # go to that renderer - the amplifier's play/pause drives its internal
         # player, not the UPnP one. The same goes for a line-in player.
@@ -1393,20 +1303,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 )
             return
         if self._dlna_entity and self._on_dlna:
-            if state == STOP and self._others_on_renderer():
-                # Another room still listens to this shared renderer. Music
-                # Assistant stops a room before moving it between groups, and
-                # that must not silence the others: take only this room off.
-                async with self.coordinator.control_lock:
-                    failed = await self._async_isolate(
-                        [z for z in self._group_zones if z not in LINE_IN_PLAYERS]
-                    )
-                    self.coordinator.apply_optimistic()
-                if failed:
-                    raise HomeAssistantError(
-                        f"Zones {sorted(failed)} could not be taken off the shared player"
-                    )
-                return
             await self._async_dlna_service(
                 {PLAY: "media_play", PAUSE: "media_pause", STOP: "media_stop"}[state]
             )
@@ -1417,6 +1313,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 self.coordinator.hub.async_set_play_state(zone, state), description
             )
 
+    @traced
     async def async_media_next_track(self) -> None:
         if self._has_queue:
             await self._async_advance(1)
@@ -1432,6 +1329,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 self.coordinator.hub.async_track_step(zone, STEP_NEXT), "next track"
             )
 
+    @traced
     async def async_media_previous_track(self) -> None:
         if self._has_queue:
             await self._async_advance(-1)
@@ -1674,6 +1572,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
     def _has_queue(self) -> bool:
         return len(self._queue) > 1
 
+    @traced
     async def async_play_media(
         self, media_type: str, media_id: str, **kwargs
     ) -> None:
@@ -1688,7 +1587,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         announce = kwargs.get("announce", False)
         enqueue = kwargs.get("enqueue")
         self.coordinator.recent_play[self._zone] = time.monotonic()
-        self.coordinator.transport_count += 1
 
         if announce:
             await self._async_announce(media_type, media_id, **kwargs)
@@ -1795,7 +1693,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
 
     async def _async_play_item(self, media_type: str, media_id: str, **kwargs) -> None:
         """Play exactly one item, without touching the queue."""
-        self.coordinator.transport_count += 1
         kwargs["extra"] = _normalize_media_extra(
             kwargs.get("extra", self._media_extras.get(media_id, {}))
         )
@@ -1862,7 +1759,10 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 continue
             self.coordinator.parked.add(zone)
             if state.power:
-                if not is_silent_input(state.source, self.coordinator.data.aliases):
+                if not (
+                    same_input(state.source, leave_source)
+                    or is_silent_input(state.source, self.coordinator.data.aliases)
+                ):
                     audible.append(zone)
             elif state.source != leave_source:
                 # Switched off, so not heard: no need to wait for confirmation.
@@ -1940,6 +1840,33 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 f"Line-in player {player} refused the media: {err}"
             ) from err
 
+    async def _async_require_renderer(self, targets: list[str]) -> None:
+        """Fail with a clear message if none of the renderers can play.
+
+        Checked before any room is switched, so a missing renderer does not
+        silence rooms that are listening to something else.
+        """
+
+        def missing() -> bool:
+            states = [self.hass.states.get(entity) for entity in targets]
+            return all(s is None or s.state == "unavailable" for s in states)
+
+        if not missing():
+            return
+        # It may have come back since Home Assistant last looked.
+        try:
+            await self.hass.services.async_call(
+                "homeassistant", "update_entity", {"entity_id": targets}, blocking=True
+            )
+        except Exception as err:  # noqa: BLE001 - the check below decides
+            _LOGGER.debug("Could not refresh %s: %s", targets, err)
+        if missing():
+            raise HomeAssistantError(
+                f"DLNA player {', '.join(targets)} is unavailable, so this room "
+                "cannot play. Check that the player is on the network, then reload "
+                "it in Home Assistant's DLNA Digital Media Renderer integration."
+            )
+
     async def _async_start_renderers(
         self, targets: list[str], media_type: str, media_id: str, extra: dict | None
     ) -> list[str]:
@@ -1980,10 +1907,11 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         the same media to each member's renderer - otherwise only the room you
         pressed play on makes any sound.
         """
+        targets = self._group_renderers() or [dlna_entity]
+        await self._async_require_renderer(targets)
         await self._async_park_siblings()
         await self._async_wake(SOURCE_DLNA)
 
-        targets = self._group_renderers() or [dlna_entity]
         _LOGGER.debug(
             "Zone %s playing %s (%s) on %s",
             self._zone, media_id, media_type, ", ".join(targets),

@@ -9,13 +9,24 @@ from datetime import timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .entity import amplifier_device_info
-from .const import DEFAULT_PORT, DOMAIN, PLAY, SCAN_INTERVAL, STOP
+from .const import (
+    CONF_AIRPLAY_ENTITIES,
+    CONF_DLNA_ENTITIES,
+    CONF_DLNA_ENTITY,
+    DEFAULT_PORT,
+    DOMAIN,
+    LINE_IN_PLAYERS,
+    PLAY,
+    SCAN_INTERVAL,
+    STOP,
+)
 from .hub import Am8328Error, Am8328Hub
 from .protocol import ZoneState
 from .volume import VolumeControl
@@ -59,6 +70,7 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
             update_interval=timedelta(seconds=SCAN_INTERVAL),
         )
         self.hub = hub
+        self.trace = hub.trace
         self.control_lock = asyncio.Lock()
         self.volume = VolumeControl(self)
         self._snapshot = Am8328Snapshot()
@@ -79,9 +91,6 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         # Last media started per renderer, so a renderer shared by several zones
         # is not restarted once per zone.
         self.renderer_started: dict[str, tuple[str, float]] = {}
-        # Counts play, pause and stop requests, so that a renderer stopped on
-        # purpose is never resumed.
-        self.transport_count = 0
         # Entity ids by zone, so grouping can translate between the two.
         self.zone_entities: dict[int, str] = {}
         hub.set_now_playing_callback(self._handle_now_playing)
@@ -196,6 +205,18 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         self.async_set_updated_data(self._snapshot)
 
 
+def linked_players(entry: Am8328ConfigEntry) -> list[str]:
+    """Every Home Assistant player this amplifier's rooms listen to."""
+    options = entry.options
+    players = [
+        *(options.get(CONF_DLNA_ENTITIES) or {}).values(),
+        options.get(CONF_DLNA_ENTITY),
+        *(options.get(CONF_AIRPLAY_ENTITIES) or {}).values(),
+        *(player for _source, player in LINE_IN_PLAYERS.values()),
+    ]
+    return list(dict.fromkeys(p for p in players if p))
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: Am8328ConfigEntry) -> bool:
     """Set up the AM8328 from a config entry."""
     hub = Am8328Hub(entry.data[CONF_HOST], entry.data.get(CONF_PORT, DEFAULT_PORT))
@@ -222,6 +243,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: Am8328ConfigEntry) -> bo
     entry.runtime_data.amp_device_id = amp.id
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+
+    @callback
+    def _player_changed(event: Event[EventStateChangedData]) -> None:
+        old, new = event.data["old_state"], event.data["new_state"]
+        before, after = (
+            s and (s.state, s.attributes.get("media_content_id")) for s in (old, new)
+        )
+        if before != after:
+            coordinator.trace.add(
+                "player", entity=event.data["entity_id"],
+                state=new and new.state, media=after and after[1],
+            )
+
+    if players := linked_players(entry):
+        entry.async_on_unload(
+            async_track_state_change_event(hass, players, _player_changed)
+        )
     return True
 
 

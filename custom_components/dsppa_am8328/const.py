@@ -190,8 +190,11 @@ def same_input(reported: int, wanted: int) -> bool:
 
     Network and card sources report a zone or station in the low nibble, so
     only their family counts. AUX1 and AUX2 share a family and must match.
+    A zone switched to SD/USB (0x81) is reported on the file player, 0xD1.
     """
-    if wanted & 0xF0 in (0x80, 0xB0, 0xC0):
+    if wanted & 0xF0 == 0x80:
+        return reported & 0xF0 in (0x80, 0x90, 0xD0)
+    if wanted & 0xF0 in (0xB0, 0xC0):
         return reported & 0xF0 == wanted & 0xF0
     return reported == wanted
 
