@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.12
+
+- Adding a room to a group or removing one no longer stops the music in the other rooms. If the shared DLNA player is interrupted when a room changes input, it is resumed for the rooms still listening (with a log warning). Music that was stopped or paused on purpose stays stopped.
+- Stopping a room that is not in the group, but still listens to the shared DLNA player, now takes only that room off the player instead of stopping it for everyone.
+
 ## 1.0.11
 
 - Grouped rooms keep their own volume. A room's slider and volume buttons now change only that room, and Music Assistant's group slider moves every room while keeping their balance. Before, each room's level was copied to the whole group, so all rooms ended up at the last level sent and the group slider jumped back.
