@@ -352,7 +352,8 @@ async def test_old_readings_do_not_move_the_slider_back(rig):
     await poll_during(
         rig, [rig.rooms[z].async_set_volume_level(v / 100) for z, v in targets.items()]
     )
-    assert shown == {z: [v] for z, v in targets.items()}
+    # One move from the old level to the new one, and never back.
+    assert shown == {POOL: [78], BAR: [30, 62], BBQ: [20, 56]}
 
 
 @scenario
@@ -458,3 +459,86 @@ async def test_stopping_a_room_outside_the_group_keeps_the_player(rig):
     await rig.rooms[BAR].async_media_stop()
     assert rig.heard(BAR) is None
     assert rig.heard(POOL) == URL
+
+
+@scenario
+async def test_sync_sets_the_group_to_the_sliders_level(rig):
+    """Music Assistant sends scaled levels; all rooms take the slider's own."""
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20, GYM: 50})
+    slow_amplifier(rig, 0.3)
+    rig.coordinator.volume.sync = True
+    shown = record_shown_volume(rig, POOL, BAR, BBQ)
+    # Turned down to 30, quietest room first: the hardest case for the slider.
+    await poll_during(
+        rig,
+        [
+            rig.rooms[z].async_set_volume_level(v / 100)
+            for z, v in ((BBQ, 10), (BAR, 15), (POOL, 30))
+        ],
+    )
+    assert volumes(rig, POOL, BAR, BBQ, GYM) == [30, 30, 30, 50]
+    # Each room goes straight from its old level to the new one.
+    assert shown == {POOL: [60, 30], BAR: [30], BBQ: [20, 30]}
+
+
+@scenario
+async def test_sync_follows_a_dragged_group_slider(rig):
+    await rig.join(POOL, BAR)
+    set_volumes(rig, {POOL: 80, BAR: 40})
+    slow_amplifier(rig, 0.1)
+    rig.coordinator.volume.sync = True
+    shown = record_shown_volume(rig, POOL)
+
+    async def move(wait: float, zone: int, level: int) -> None:
+        await asyncio.sleep(wait)
+        await rig.rooms[zone].async_set_volume_level(level / 100)
+
+    moves = []
+    for i, level in enumerate((70, 60, 50, 40)):
+        moves += [move(0.1 * i, BAR, level // 2), move(0.1 * i + 0.01, POOL, level)]
+    await poll_during(rig, moves)
+    assert shown[POOL] == sorted(shown[POOL], reverse=True)
+    assert volumes(rig, POOL, BAR) == [40, 40]
+
+
+@scenario
+async def test_sync_applies_one_rooms_change_to_the_group(rig):
+    await rig.join(POOL, BAR)
+    set_volumes(rig, {POOL: 60, BAR: 30, GYM: 50})
+    rig.coordinator.volume.sync = True
+    await rig.rooms[BAR].async_set_volume_level(0.4)
+    assert volumes(rig, POOL, BAR, GYM) == [40, 40, 50]
+    # Two quick presses both count.
+    await asyncio.gather(
+        rig.rooms[BAR].async_volume_up(), rig.rooms[BAR].async_volume_up()
+    )
+    assert volumes(rig, POOL, BAR, GYM) == [50, 50, 50]
+
+
+@scenario
+async def test_sync_switch_starts_off_and_is_remembered(rig):
+    from homeassistant.core import State
+
+    from custom_components.dsppa_am8328.switch import Am8328VolumeSync
+
+    entry = SimpleNamespace(
+        entry_id="e",
+        title="ControlX",
+        runtime_data=SimpleNamespace(coordinator=rig.coordinator, info=[]),
+    )
+    switch = Am8328VolumeSync(entry)
+    switch.async_write_ha_state = lambda: None
+    last = None
+
+    async def last_state():
+        return last
+
+    switch.async_get_last_state = last_state
+    await switch.async_added_to_hass()
+    assert switch.is_on is False
+    last = State("switch.sync_group_volume", "on")
+    await switch.async_added_to_hass()
+    assert switch.is_on is rig.coordinator.volume.sync is True
+    await switch.async_turn_off()
+    assert rig.coordinator.volume.sync is False

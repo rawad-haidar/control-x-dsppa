@@ -151,10 +151,6 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         self._last_media_type: str = ""
         self._last_media_id: str = ""
         self._announce_saved_volume: float | None = None
-        # The level being set, shown until the amplifier confirms it.
-        self._volume_target: int | None = None
-        self._volume_request = 0
-        self._volume_lock = asyncio.Lock()
         # When this zone last started its line-in player itself.
         self._line_in_play_at: float = float("-inf")
         self._attr_repeat = RepeatMode.OFF
@@ -457,21 +453,8 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
 
     @property
     def volume_level(self) -> float | None:
-        volume = self._current_volume
+        volume = self.coordinator.volume.current(self._zone)
         return None if volume is None else volume / MAX_VOLUME
-
-    @property
-    def _current_volume(self) -> int | None:
-        """The requested level while one is being set, else the reported one.
-
-        A poll can still read the old level just after a change; showing it
-        would make the slider jump back and forth.
-        """
-        if self._state is None:
-            return None
-        if self._volume_target is not None:
-            return self._volume_target
-        return self._state.volume
 
     @property
     def source_list(self) -> list[str]:
@@ -1225,7 +1208,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
                 return
             try:
                 await self.coordinator.hub.async_set_volume(
-                    self._zone, self._current_volume
+                    self._zone, self.coordinator.volume.current(self._zone)
                 )
             except Am8328Error:
                 pass
@@ -1347,60 +1330,13 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         )
 
     async def async_set_volume_level(self, volume: float) -> None:
-        level = round(volume * MAX_VOLUME)
-        await self._async_apply_volume(level)
-
-    async def _async_apply_volume(self, level: int) -> None:
-        """Set this zone's volume only, and confirm it.
-
-        Grouped rooms keep their own level. Music Assistant's group slider
-        works out a level per room and sends each one separately, so copying
-        a level to the rest of the group would undo the others.
-        """
-        if self._state is None:
-            return
-        level = max(0, min(level, MAX_VOLUME))
-        self._volume_request += 1
-        request = self._volume_request
-        self._volume_target = level
-        self.async_write_ha_state()
-        try:
-            # Not the control lock: volume does not depend on source switching,
-            # and grouped rooms should change together, not one after another.
-            async with self._volume_lock:
-                for delay in SETTLE_DELAYS:
-                    if request != self._volume_request:
-                        return  # the slider has moved on; only the last level counts
-                    await self.coordinator.hub.async_set_volume(self._zone, level)
-                    await asyncio.sleep(delay)
-                    try:
-                        actual = await self.coordinator.hub.async_get_state()
-                    except Am8328Error:
-                        continue
-                    if self._zone not in actual or self._state is None:
-                        continue
-                    self._state.volume = actual[self._zone].volume
-                    if self._state.volume == level:
-                        return
-                if request == self._volume_request:
-                    raise HomeAssistantError(
-                        f"Volume was not confirmed for zone {self._zone}; "
-                        f"requested {level}%"
-                    )
-        finally:
-            if request == self._volume_request:
-                self._volume_target = None
-                self.async_write_ha_state()
+        await self.coordinator.volume.async_set(self._zone, round(volume * MAX_VOLUME))
 
     async def async_volume_up(self) -> None:
-        if self._state is None:
-            return
-        await self._async_apply_volume(self._current_volume + VOLUME_STEP)
+        await self.coordinator.volume.async_step(self._zone, VOLUME_STEP)
 
     async def async_volume_down(self) -> None:
-        if self._state is None:
-            return
-        await self._async_apply_volume(self._current_volume - VOLUME_STEP)
+        await self.coordinator.volume.async_step(self._zone, -VOLUME_STEP)
 
     async def async_select_source(self, source: str) -> None:
         value = self._resolve_source(source)
@@ -1801,7 +1737,7 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
             return
 
         # Save and duck volume
-        saved_volume = self._current_volume
+        saved_volume = self.coordinator.volume.current(self._zone)
         announce_level = round(ANNOUNCE_VOLUME * MAX_VOLUME)
         _LOGGER.debug(
             "Zone %s announce: ducking volume %d -> %d",

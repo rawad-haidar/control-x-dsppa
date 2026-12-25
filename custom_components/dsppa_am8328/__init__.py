@@ -18,9 +18,10 @@ from .entity import amplifier_device_info
 from .const import DEFAULT_PORT, DOMAIN, PLAY, SCAN_INTERVAL, STOP
 from .hub import Am8328Error, Am8328Hub
 from .protocol import ZoneState
+from .volume import VolumeControl
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.MEDIA_PLAYER, Platform.NUMBER]
+PLATFORMS = [Platform.MEDIA_PLAYER, Platform.NUMBER, Platform.SWITCH]
 
 type Am8328ConfigEntry = ConfigEntry["Am8328Data"]
 
@@ -59,6 +60,7 @@ class Am8328Coordinator(DataUpdateCoordinator[Am8328Snapshot]):
         )
         self.hub = hub
         self.control_lock = asyncio.Lock()
+        self.volume = VolumeControl(self)
         self._snapshot = Am8328Snapshot()
         self._static_loaded = False
         self._static_attempts = 0

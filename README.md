@@ -27,6 +27,7 @@ Restart Home Assistant and add the integration as above. Do not copy the outer r
 
 - Per-zone media players: power, volume, mute and source selection.
 - Per-zone bass and treble number entities.
+- A **Sync group volume** switch: on, grouped rooms share one volume; off (the default), each keeps its own.
 - Playback and media browsing where supported by the selected source and amplifier.
 - Optional DLNA renderer and AirPlay player links for individual zones.
 - Optional automatic zone wake-up when linked players start playback.
