@@ -1243,31 +1243,32 @@ class Am8328Zone(CoordinatorEntity[Am8328Coordinator], MediaPlayerEntity):
         await self._async_apply_volume(level)
 
     async def _async_apply_volume(self, level: int) -> None:
-        """Set this zone and every zone grouped with it to the same level."""
+        """Set this zone's volume only, and confirm it.
+
+        Grouped rooms keep their own level. Music Assistant's group slider
+        works out a level per room and sends each one separately, so copying
+        a level to the rest of the group would undo the others.
+        """
         if self._state is None:
             return
         level = max(0, min(level, MAX_VOLUME))
         async with self.coordinator.control_lock:
-            members = list(self._group_zones)
-            pending = list(members)
-            for attempt in range(3):
-                for zone in pending:
-                    await self.coordinator.hub.async_set_volume(zone, level)
+            confirmed = False
+            for _ in range(3):
+                await self.coordinator.hub.async_set_volume(self._zone, level)
                 await asyncio.sleep(0.2)
-                actual = await self.coordinator.hub.async_get_state()
-                pending = [
-                    zone for zone in members
-                    if zone not in actual or actual[zone].volume != level
-                ]
-                for zone in members:
-                    if zone in actual and zone in self.coordinator.data.zones:
-                        self.coordinator.data.zones[zone].volume = actual[zone].volume
-                if not pending:
+                actual = (await self.coordinator.hub.async_get_state()).get(self._zone)
+                if actual is None:
+                    continue
+                if self._state is not None:
+                    self._state.volume = actual.volume
+                if actual.volume == level:
+                    confirmed = True
                     break
             self.coordinator.apply_optimistic()
-            if pending:
+            if not confirmed:
                 raise HomeAssistantError(
-                    f"Volume was not confirmed for zones {pending}; requested {level}%"
+                    f"Volume was not confirmed for zone {self._zone}; requested {level}%"
                 )
 
     async def async_volume_up(self) -> None:

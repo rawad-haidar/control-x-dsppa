@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.11
+
+- Grouped rooms keep their own volume. A room's slider and volume buttons now change only that room, and Music Assistant's group slider moves every room while keeping their balance. Before, each room's level was copied to the whole group, so all rooms ended up at the last level sent and the group slider jumped back.
+
 ## 1.0.10
 
 - Fix rooms staying silent while their DLNA renderer plays: starting playback now checks with the amplifier that each room really switched on and moved to DLNA, and repeats the command if it did not. Before, the command was sent once, or skipped when the integration wrongly believed the room was already on DLNA. A warning is logged if a room still does not switch.

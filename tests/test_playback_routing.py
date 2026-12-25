@@ -247,3 +247,37 @@ async def test_other_rooms_on_the_renderer_are_parked(rig):
     await rig.play(POOL, URL + "2")
     assert rig.heard(POOL) == URL + "2"
     assert rig.heard(BAR) is None
+
+
+def set_volumes(rig, volumes: dict[int, int]) -> None:
+    for zone, level in volumes.items():
+        rig.hub.zones[zone].volume = level
+        rig.coordinator.data.zones[zone].volume = level
+
+
+def volumes(rig, *zones: int) -> list[int]:
+    return [rig.hub.zones[z].volume for z in zones]
+
+
+@scenario
+async def test_group_slider_keeps_each_rooms_level(rig):
+    """Music Assistant sends every grouped room its own level at once."""
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20})
+    await asyncio.gather(
+        *(
+            rig.rooms[zone].async_set_volume_level(level)
+            for zone, level in ((POOL, 0.78), (BAR, 0.62), (BBQ, 0.56))
+        )
+    )
+    assert volumes(rig, POOL, BAR, BBQ) == [78, 62, 56]
+
+
+@scenario
+async def test_room_volume_leaves_the_group_alone(rig):
+    await rig.join(POOL, BAR, BBQ)
+    set_volumes(rig, {POOL: 60, BAR: 30, BBQ: 20})
+    await rig.rooms[BAR].async_set_volume_level(0.4)
+    await rig.rooms[BBQ].async_volume_up()
+    await rig.rooms[POOL].async_volume_down()
+    assert volumes(rig, POOL, BAR, BBQ) == [55, 40, 25]
