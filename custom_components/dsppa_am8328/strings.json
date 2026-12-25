@@ -27,6 +27,11 @@
       "bass": {
         "name": "Bass"
       }
+    },
+    "switch": {
+      "sync_group_volume": {
+        "name": "Sync group volume"
+      }
     }
   },
   "options": {

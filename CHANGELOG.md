@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.13
+
+- New **Sync group volume** switch on the amplifier's device, off by default. With it on, changing the volume of any grouped room, or Music Assistant's group slider, sets every room in the group to the same level. With it off, each room keeps its own level as before. The choice is kept after a restart.
+
 ## 1.0.12
 
 - Adding a room to a group or removing one no longer stops the music in the other rooms. If the shared DLNA player is interrupted when a room changes input, it is resumed for the rooms still listening (with a log warning). Music that was stopped or paused on purpose stays stopped.
